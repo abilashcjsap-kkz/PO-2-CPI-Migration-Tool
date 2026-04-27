@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import platform
@@ -12,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tkinter import END, MULTIPLE, Tk, filedialog, messagebox, StringVar
 from tkinter import ttk
-from urllib import error, request
+from urllib import error, parse, request
 
 CONFIG_FILE = Path("config.json")
 
@@ -24,6 +25,7 @@ class ConnectionDetails:
     po_username: str = ""
     po_password: str = ""
     cpi_url: str = ""
+    cpi_token_url: str = ""
     cpi_client_id: str = ""
     cpi_client_secret: str = ""
 
@@ -32,7 +34,7 @@ class MigrationToolApp:
     def __init__(self, root: Tk) -> None:
         self.root = root
         self.root.title("PO to CPI Migration Tool")
-        self.root.geometry("980x720")
+        self.root.geometry("1020x760")
 
         self.details = ConnectionDetails()
         self.interfaces: list[dict] = []
@@ -44,6 +46,7 @@ class MigrationToolApp:
             "po_username": StringVar(),
             "po_password": StringVar(),
             "cpi_url": StringVar(),
+            "cpi_token_url": StringVar(),
             "cpi_client_id": StringVar(),
             "cpi_client_secret": StringVar(),
         }
@@ -71,6 +74,7 @@ class MigrationToolApp:
             ("PO Username", "po_username"),
             ("PO Password", "po_password"),
             ("CPI Tenant URL", "cpi_url"),
+            ("CPI Token URL", "cpi_token_url"),
             ("CPI Client ID", "cpi_client_id"),
             ("CPI Client Secret", "cpi_client_secret"),
         ]
@@ -78,7 +82,7 @@ class MigrationToolApp:
         for row, (label, key) in enumerate(labels):
             ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=8)
             show = "*" if "password" in key or "secret" in key else ""
-            ttk.Entry(parent, textvariable=self.vars[key], show=show, width=64).grid(
+            ttk.Entry(parent, textvariable=self.vars[key], show=show, width=72).grid(
                 row=row, column=1, sticky="we", padx=8, pady=8
             )
 
@@ -98,8 +102,8 @@ class MigrationToolApp:
         top_actions.pack(fill="x", padx=8, pady=8)
 
         ttk.Button(top_actions, text="Display Interfaces", command=self.load_interfaces).pack(side="left", padx=6)
-        ttk.Button(top_actions, text="Convert Selected", command=self.convert_selected).pack(side="left", padx=6)
-        ttk.Button(top_actions, text="Update Converted to CPI", command=self.update_to_cpi).pack(side="left", padx=6)
+        ttk.Button(top_actions, text="Convert to CPI iFlow", command=self.convert_selected).pack(side="left", padx=6)
+        ttk.Button(top_actions, text="Update to CPI", command=self.update_to_cpi).pack(side="left", padx=6)
 
         list_frame = ttk.Frame(parent)
         list_frame.pack(fill="both", expand=True, padx=8, pady=8)
@@ -107,7 +111,7 @@ class MigrationToolApp:
         ttk.Label(list_frame, text="PO Interfaces (Select one or many)").pack(anchor="w")
         self.interface_listbox = self._create_listbox(list_frame)
 
-        ttk.Label(list_frame, text="Converted Interfaces").pack(anchor="w", pady=(10, 0))
+        ttk.Label(list_frame, text="Converted iFlows + Value/Message Mappings").pack(anchor="w", pady=(10, 0))
         self.converted_listbox = self._create_listbox(list_frame)
 
         self.migration_status = ttk.Label(parent, text="Migration status: Idle")
@@ -155,12 +159,22 @@ class MigrationToolApp:
         self.details = self._collect_details()
 
         def run_check() -> None:
-            po_ok = bool(self.details.po_host and self.details.po_port and self.details.po_username)
-            cpi_ok = self._ping_url(self.details.cpi_url)
+            po_ok = bool(
+                self.details.po_host
+                and self.details.po_port
+                and self.details.po_username
+                and self.details.po_password
+            )
+            token, token_msg = self._get_cpi_access_token(self.details)
+            cpi_ok = bool(token) and self._ping_url(self.details.cpi_url)
+
             status = (
                 f"Status: PO {'OK' if po_ok else 'FAILED'} | "
-                f"CPI {'OK' if cpi_ok else 'FAILED'}"
+                f"CPI {'OK' if cpi_ok else 'FAILED'} | "
+                f"Token {'OK' if token else 'FAILED'}"
             )
+            if token_msg:
+                status = f"{status} ({token_msg})"
             self.root.after(0, lambda: self.connection_status.config(text=status))
 
         threading.Thread(target=run_check, daemon=True).start()
@@ -175,6 +189,30 @@ class MigrationToolApp:
                 return True
         except Exception:
             return False
+
+    def _get_cpi_access_token(self, details: ConnectionDetails) -> tuple[str | None, str]:
+        if not details.cpi_token_url:
+            return None, "Provide CPI Token URL"
+        if not details.cpi_client_id or not details.cpi_client_secret:
+            return None, "Provide CPI client credentials"
+
+        data = parse.urlencode({"grant_type": "client_credentials"}).encode("utf-8")
+        credentials = f"{details.cpi_client_id}:{details.cpi_client_secret}".encode("utf-8")
+        encoded = base64.b64encode(credentials).decode("utf-8")
+
+        req = request.Request(details.cpi_token_url, data=data, method="POST")
+        req.add_header("Authorization", f"Basic {encoded}")
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+
+        try:
+            with request.urlopen(req, timeout=12) as response:
+                body = json.loads(response.read().decode("utf-8"))
+                token = body.get("access_token")
+                if not token:
+                    return None, "Token response did not include access_token"
+                return str(token), ""
+        except Exception as exc:
+            return None, f"Token fetch failed: {exc.__class__.__name__}"
 
     def load_interfaces(self) -> None:
         self.details = self._collect_details()
@@ -203,21 +241,46 @@ class MigrationToolApp:
 
         for index in selected_indexes:
             source = self.interfaces[index]
+            cpi_name = source["name"].replace("_", "-")
             converted = {
-                "source": source["name"],
-                "cpi_name": source["name"].replace("_", "-") + "-CPI",
-                "flow_type": "IntegrationFlow",
-                "mapping_version": source["version"],
-                "payload": {
-                    "adapterType": source["type"],
-                    "convertedFrom": "SAP PO",
+                "source_interface": source,
+                "iflow": {
+                    "name": f"{cpi_name}-iFlow",
+                    "artifactType": "IntegrationFlow",
+                    "version": source["version"],
+                    "runtime": "CloudIntegration",
+                    "design": {
+                        "senderAdapter": source["type"],
+                        "receiverAdapter": "HTTPS",
+                        "notes": "Auto-generated from SAP PO interface",
+                    },
+                },
+                "value_mapping": {
+                    "name": f"{cpi_name}-ValueMapping",
+                    "sourceScheme": "SAP_PO",
+                    "targetScheme": "SAP_CPI",
+                    "entries": [
+                        {"source": f"{source['name']}_SRC", "target": f"{cpi_name}_TGT"}
+                    ],
+                },
+                "message_mapping": {
+                    "name": f"{cpi_name}-MessageMapping",
+                    "sourceMessage": f"{source['name']}_Request",
+                    "targetMessage": f"{cpi_name}_Request",
+                    "functions": ["mapHeaders", "mapPayload", "mapContext"],
                 },
             }
             self.converted_interfaces.append(converted)
-            self.converted_listbox.insert(END, f"{converted['cpi_name']} ({converted['flow_type']})")
+            self.converted_listbox.insert(
+                END,
+                f"{converted['iflow']['name']} | {converted['value_mapping']['name']} | {converted['message_mapping']['name']}",
+            )
 
         self.migration_status.config(
-            text=f"Migration status: Converted {len(self.converted_interfaces)} interface(s) from PO to CPI"
+            text=(
+                f"Migration status: Converted {len(self.converted_interfaces)} interface(s) "
+                "to CPI iFlow, Value Mapping, and Message Mapping"
+            )
         )
 
     def update_to_cpi(self) -> None:
@@ -226,52 +289,77 @@ class MigrationToolApp:
             return
 
         self.details = self._collect_details()
-        cpi_target = self.details.cpi_url.rstrip("/") + "/api/v1/interfaces"
+        token, token_error = self._get_cpi_access_token(self.details)
+        if not token:
+            messagebox.showerror("Token Error", f"Unable to get CPI access token. {token_error}")
+            return
 
         failures: list[dict] = []
         success = 0
 
         for interface in self.converted_interfaces:
-            try:
-                body = json.dumps(interface).encode("utf-8")
-                req = request.Request(cpi_target, data=body, method="POST")
-                req.add_header("Content-Type", "application/json")
-                with request.urlopen(req, timeout=10):
+            artifact_posts = [
+                ("iflow", interface["iflow"], "/api/v1/iflows"),
+                ("value_mapping", interface["value_mapping"], "/api/v1/valueMappings"),
+                ("message_mapping", interface["message_mapping"], "/api/v1/messageMappings"),
+            ]
+            for artifact_type, payload, endpoint in artifact_posts:
+                upload_ok, reason = self._post_artifact(payload, endpoint, token)
+                if upload_ok:
                     success += 1
-            except (error.URLError, ValueError):
-                failures.append(interface)
+                else:
+                    failures.append(
+                        {
+                            "artifact_type": artifact_type,
+                            "endpoint": endpoint,
+                            "reason": reason,
+                            "payload": payload,
+                        }
+                    )
 
         if failures:
             self._handle_failed_uploads(failures)
             self.migration_status.config(
-                text=f"Migration status: {success} uploaded, {len(failures)} failed. Download folder prepared."
+                text=f"Migration status: {success} artifact(s) uploaded, {len(failures)} failed. Download folder prepared."
             )
         else:
             self.migration_status.config(
-                text=f"Migration status: All {success} converted interfaces updated to CPI successfully"
+                text=f"Migration status: All {success} iFlow/ValueMapping/MessageMapping artifacts updated to CPI"
             )
-            messagebox.showinfo("Upload Complete", "All converted interfaces were updated to CPI.")
+            messagebox.showinfo("Upload Complete", "All converted artifacts were updated to CPI.")
+
+    def _post_artifact(self, payload: dict, endpoint: str, token: str) -> tuple[bool, str]:
+        target = self.details.cpi_url.rstrip("/") + endpoint
+        try:
+            body = json.dumps(payload).encode("utf-8")
+            req = request.Request(target, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("Authorization", f"Bearer {token}")
+            with request.urlopen(req, timeout=12):
+                return True, ""
+        except (error.URLError, ValueError) as exc:
+            return False, str(exc)
 
     def _handle_failed_uploads(self, failures: list[dict]) -> None:
         messagebox.showwarning(
             "CPI Update Failed",
-            "One or more CPI updates failed. Choose a local folder to download failed converted interfaces.",
+            "One or more CPI updates failed. Choose a local folder to download failed converted artifacts.",
         )
-        target_dir = filedialog.askdirectory(title="Select local folder for failed interface downloads")
+        target_dir = filedialog.askdirectory(title="Select local folder for failed artifact downloads")
         if not target_dir:
             return
 
         output = Path(target_dir)
         output.mkdir(parents=True, exist_ok=True)
 
-        for item in failures:
-            name = item["cpi_name"].replace("/", "-")
-            output_file = output / f"{name}.json"
+        for index, item in enumerate(failures, start=1):
+            artifact = item["payload"].get("name", f"artifact-{index}").replace("/", "-")
+            output_file = output / f"{index:02d}_{item['artifact_type']}_{artifact}.json"
             with output_file.open("w", encoding="utf-8") as handle:
                 json.dump(item, handle, indent=2)
 
         self._open_folder(output)
-        messagebox.showinfo("Downloads Ready", f"Failed interfaces were saved to: {output}")
+        messagebox.showinfo("Downloads Ready", f"Failed artifacts were saved to: {output}")
 
     @staticmethod
     def _open_folder(path: Path) -> None:
@@ -284,7 +372,6 @@ class MigrationToolApp:
             else:
                 subprocess.Popen(["xdg-open", str(path)])
         except Exception:
-            # Folder opening can fail in headless environments. File export still succeeds.
             pass
 
 
@@ -294,7 +381,7 @@ def main() -> None:
     if "clam" in style.theme_names():
         style.theme_use("clam")
 
-    app = MigrationToolApp(root)
+    MigrationToolApp(root)
     root.mainloop()
 
 
